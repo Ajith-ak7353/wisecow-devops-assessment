@@ -9,13 +9,25 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: wisecow-deployment
+  cancel-in-progress: false
+
 jobs:
+
   build-and-push:
+    name: Build and Publish Docker Image
     runs-on: ubuntu-latest
+
+    outputs:
+      image_tag: ${{ steps.version.outputs.tag }}
 
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
+
+      - name: Validate shell script
+        run: bash -n wisecow.sh
 
       - name: Generate image version
         id: version
@@ -39,3 +51,68 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/wisecow:${{ steps.version.outputs.tag }}
             ${{ secrets.DOCKERHUB_USERNAME }}/wisecow:latest
+
+  deploy:
+    name: Deploy to Minikube
+    needs: build-and-push
+    runs-on: [self-hosted, linux, x64, minikube]
+
+    timeout-minutes: 10
+
+    env:
+      IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Verify Kubernetes connectivity
+        run: |
+          kubectl --context=minikube get nodes
+
+      - name: Deploy Kubernetes resources
+        run: |
+          kubectl set image \
+            -f k8s/deployment.yaml \
+            wisecow=ajith7353/wisecow:${IMAGE_TAG} \
+            --local -o yaml | \
+          kubectl --context=minikube -n default apply -f -
+
+          kubectl --context=minikube -n default \
+            apply -f k8s/service.yaml
+
+      - name: Verify rolling update
+        run: |
+          kubectl --context=minikube -n default \
+            rollout status deployment/wisecow \
+            --timeout=300s
+
+      - name: Verify Kubernetes resources
+        run: |
+          kubectl --context=minikube -n default get pods
+          kubectl --context=minikube -n default get deployment -o wide
+          kubectl --context=minikube -n default get svc
+
+      - name: Application smoke test
+        run: |
+          kubectl --context=minikube -n default \
+            port-forward svc/wisecow-service \
+            18080:4499 > /tmp/wisecow-test.log 2>&1 &
+
+          PF_PID=$!
+          trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
+
+          curl --fail --show-error \
+            --retry 5 \
+            --retry-delay 2 \
+            --retry-connrefused \
+            --max-time 10 \
+            http://127.0.0.1:18080/
+
+      - name: Deployment diagnostics
+        if: failure()
+        run: |
+          kubectl --context=minikube -n default get pods -o wide
+          kubectl --context=minikube -n default describe deployment wisecow
+          kubectl --context=minikube -n default get events \
+            --sort-by=.lastTimestamp
