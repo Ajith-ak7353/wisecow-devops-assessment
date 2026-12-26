@@ -15,9 +15,11 @@ concurrency:
 
 jobs:
 
+  # Continuous Integration
   build-and-push:
     name: Build and Publish Docker Image
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     outputs:
       image_tag: ${{ steps.version.outputs.tag }}
@@ -47,20 +49,27 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: ./Dockerfile
           push: true
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/wisecow:${{ steps.version.outputs.tag }}
             ${{ secrets.DOCKERHUB_USERNAME }}/wisecow:latest
 
-    deploy:
+      - name: Display published image
+        run: |
+          echo "Published image: ajith7353/wisecow:${{ steps.version.outputs.tag }}"
+
+
+  # Continuous Deployment
+  deploy:
     name: Deploy to Minikube
     needs: build-and-push
     runs-on: [self-hosted, linux, x64, minikube]
-
     timeout-minutes: 15
 
     env:
       IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+      IMAGE_NAME: ajith7353/wisecow
 
     steps:
       - name: Checkout source code
@@ -70,22 +79,48 @@ jobs:
         run: |
           kubectl --context=minikube get nodes
 
+      - name: Verify Ingress controller
+        run: |
+          kubectl --context=minikube \
+            -n ingress-nginx rollout status \
+            deployment/ingress-nginx-controller \
+            --timeout=180s
+
+      - name: Verify TLS certificate files
+        run: |
+          test -f "$HOME/wisecow-certs/tls.crt"
+          test -f "$HOME/wisecow-certs/tls.key"
+
+          openssl x509 \
+            -in "$HOME/wisecow-certs/tls.crt" \
+            -noout -subject -dates
+
+          openssl x509 \
+            -in "$HOME/wisecow-certs/tls.crt" \
+            -checkend 0 -noout
+
       - name: Configure TLS secret
         run: |
+          set -euo pipefail
+
           kubectl --context=minikube -n default \
             create secret tls wisecow-tls \
             --cert="$HOME/wisecow-certs/tls.crt" \
             --key="$HOME/wisecow-certs/tls.key" \
             --dry-run=client -o yaml | \
-          kubectl --context=minikube -n default apply -f -
+          kubectl --context=minikube -n default \
+            apply -f -
 
       - name: Deploy Kubernetes resources
         run: |
+          set -euo pipefail
+
           kubectl set image \
             -f k8s/deployment.yaml \
-            wisecow=ajith7353/wisecow:${IMAGE_TAG} \
+            wisecow=${IMAGE_NAME}:${IMAGE_TAG} \
             --local -o yaml | \
-          kubectl --context=minikube -n default apply -f -
+          kubectl --context=minikube -n default \
+            apply -f -
 
           kubectl --context=minikube -n default \
             apply -f k8s/service.yaml
@@ -102,18 +137,23 @@ jobs:
       - name: Verify Kubernetes resources
         run: |
           kubectl --context=minikube -n default get pods
-          kubectl --context=minikube -n default get deployment
+          kubectl --context=minikube -n default get deployment -o wide
           kubectl --context=minikube -n default get svc
           kubectl --context=minikube -n default get ingress
 
       - name: HTTPS smoke test
         run: |
+          set -euo pipefail
+
           kubectl --context=minikube -n ingress-nginx \
             port-forward svc/ingress-nginx-controller \
             18443:443 > /tmp/wisecow-https-test.log 2>&1 &
 
           PF_PID=$!
+
           trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
+
+          sleep 3
 
           curl --fail --show-error \
             --retry 5 \
@@ -128,7 +168,23 @@ jobs:
         if: failure()
         run: |
           kubectl --context=minikube -n default get pods -o wide
-          kubectl --context=minikube -n default describe deployment wisecow
-          kubectl --context=minikube -n default describe ingress wisecow-ingress
-          kubectl --context=minikube -n default get events \
-            --sort-by=.lastTimestamp
+
+          kubectl --context=minikube -n default \
+            describe deployment wisecow || true
+
+          kubectl --context=minikube -n default \
+            describe ingress wisecow-ingress || true
+
+          kubectl --context=minikube -n default \
+            get events --sort-by=.lastTimestamp
+
+          cat /tmp/wisecow-https-test.log 2>/dev/null || true
+
+      - name: Deployment summary
+        if: success()
+        run: |
+          echo "Deployment completed successfully"
+          echo "Docker image: ${IMAGE_NAME}:${IMAGE_TAG}"
+          echo "Kubernetes cluster: Minikube"
+          echo "Namespace: default"
+          echo "HTTPS smoke test: Passed"
