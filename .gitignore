@@ -4,3 +4,4 @@ dockerpass
 *.crt
 *.pem
 *.p12
+automation/logs/

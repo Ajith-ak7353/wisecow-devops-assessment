@@ -321,3 +321,9 @@ DevOps Assessment – AccuKnox
 
 ### HTTPS and TLS Verification
 ![HTTPS Verification](screenshots/https-test.png)
+## Problem 2 – Automation Scripts
+
+- System Health Monitoring
+- Application Health Checker
+
+[View implementation and documentation](automation/README.md)
