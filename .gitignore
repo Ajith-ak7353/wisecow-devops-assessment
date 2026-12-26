@@ -1,2 +1,6 @@
 githubpass
 dockerpass
+*.key
+*.crt
+*.pem
+*.p12
